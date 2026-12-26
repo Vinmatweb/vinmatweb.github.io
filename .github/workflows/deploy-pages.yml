@@ -5,7 +5,8 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: '23 * * * *'
+    # Refresh the independently maintained Edugames source even when this repository is unchanged.
+    - cron: '29 * * * *'
 
 permissions:
   contents: read
@@ -19,6 +20,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      edugames_sha: ${{ steps.edugames-revision.outputs.sha }}
     steps:
       - name: Checkout vinmat.eu root site
         uses: actions/checkout@v4
@@ -32,6 +35,10 @@ jobs:
           ref: main
           path: edugames-source
           persist-credentials: false
+
+      - name: Record Edugames source revision
+        id: edugames-revision
+        run: echo "sha=$(git -C edugames-source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -67,6 +74,19 @@ jobs:
           cp -a edugames-source/out/. publish/edugames/
           touch publish/.nojekyll
 
+      - name: Verify essential site files and analytics before publishing
+        run: |
+          test -s publish/index.html
+          test -s publish/edugames/index.html
+          test -f publish/.nojekyll
+          cmp site/index.html publish/index.html
+          cmp site/CNAME publish/CNAME
+          grep -Fxq 'vinmat.eu' publish/CNAME
+          grep -Fq 'https://vinmat.goatcounter.com/count' publish/index.html
+          grep -Fq 'https://vinmat.goatcounter.com/count' publish/edugames/index.html
+          grep -Fq 'https://gc.zgo.at/count.js' publish/index.html
+          grep -Fq 'https://gc.zgo.at/count.js' publish/edugames/index.html
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:
@@ -82,3 +102,60 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  record-deployment:
+    # Keep a lightweight, auditable record of successful cross-repository deployments.
+    # This file lives under .github, which is excluded from the public Pages artifact.
+    if: github.ref == 'refs/heads/main'
+    needs: [build, deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out current main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Record deployed revision or monthly verification
+        env:
+          EDUGAMES_SHA: ${{ needs.build.outputs.edugames_sha }}
+          ROOT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path('.github/deployment-state.json')
+          now = dt.datetime.now(dt.timezone.utc)
+          source = os.environ['EDUGAMES_SHA']
+          assert len(source) == 40 and all(c in '0123456789abcdef' for c in source)
+          if path.exists():
+              previous = json.loads(path.read_text())
+              verified = dt.datetime.fromisoformat(previous['verified_utc'])
+              if previous['edugames_sha'] == source and now - verified < dt.timedelta(days=30):
+                  print('Recent successful deployment already recorded.')
+                  raise SystemExit(0)
+
+          record = {
+              'verified_utc': now.isoformat(timespec='seconds'),
+              'edugames_sha': source,
+              'root_sha': os.environ['ROOT_SHA'],
+              'run_id': os.environ['RUN_ID'],
+              'run_attempt': os.environ['RUN_ATTEMPT'],
+          }
+          path.write_text(json.dumps(record, indent=2) + '\n')
+          PY
+          git add -- .github/deployment-state.json
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Record verified Pages deployment"
+          # Never force-push; a simultaneous user update is left intact.
+          git push origin HEAD:main
